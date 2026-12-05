@@ -1,0 +1,44 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+#
+# PROVIDE: vigilantesd
+# REQUIRE: LOGIN
+# KEYWORD: shutdown
+#
+# rc.d/vigilantesd -- inside the jail "vigilantes" (brief v5, 7.2): vigilantesd under daemon -r, as the
+# unprivileged user vigilantesd (R6: LLM-facing processes never run as root). The host watchdog restarts it
+# with "service vigilantesd restart" when its heartbeat is stale.
+
+. /etc/rc.subr
+
+name=vigilantesd
+rcvar=vigilantesd_enable
+desc="Vigilantes, the jail side"
+
+load_rc_config $name
+
+: ${vigilantesd_enable:=NO}
+# not ${name}_user: rc.subr would run daemon itself through su -m as this user, and daemon -u then
+# fails ("failed to set user environment"). daemon starts as root and drops to it with -u (2026-12-02).
+: ${vigilantesd_runas:=vigilantesd}
+: ${vigilantesd_db:=/var/db/vigilantes}
+: ${vigilantesd_dev_vms:=h2prova,h2uefi,h2radice}
+: ${vigilantesd_home:=/usr/local/vigilantes/jail/vigilantesd}
+# on | off | default: thinking of the model; on since phase 1 (M2, docs/phase1-report.md).
+: ${vigilantesd_thinking:=on}
+
+pidfile=/var/run/vigilantesd/daemon.pid
+command=/usr/sbin/daemon
+command_args="-r -R 10 -P ${pidfile} -u ${vigilantesd_runas} -t vigilantesd -o /var/log/vigilantesd.log \
+/usr/local/bin/python3 ${vigilantesd_home}/vigilantesd.py run --db ${vigilantesd_db} --dev-vms ${vigilantesd_dev_vms} --thinking ${vigilantesd_thinking}"
+start_precmd=vigilantesd_precmd
+
+vigilantesd_precmd()
+{
+	install -d -o root -m 0755 /var/run/vigilantesd
+	[ -e /var/log/vigilantesd.log ] || install -o "${vigilantesd_runas}" -m 0640 /dev/null /var/log/vigilantesd.log
+	[ -d "${vigilantesd_db}" ] || { warn "no ${vigilantesd_db}"; return 1; }
+	[ -x /usr/local/bin/python3 ] || { warn "no python3: packages not installed yet (jail/install-runtime.sh)"; return 1; }
+}
+
+run_rc_command "$1"

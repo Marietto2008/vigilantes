@@ -1,0 +1,218 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+#
+# vigilantes -- the command line of Vigilantes (brief v5, §7.1). It reads and writes only the database
+# (docs/db-layout.md) and calls vigilantes-exec, vigilantes-gpu and the supervisor's status; it never acts
+# on the host itself.
+#
+# Usage:
+#   vigilantes status                        service, database, mode, GPU, suggestions, notices
+#   vigilantes inbox                         the open suggestions, most severe first
+#   vigilantes show <id>                     one suggestion, and its decision
+#   vigilantes accept <id>                   accept a suggestion (nothing is applied: the owner applies it)
+#   vigilantes reject <id> "<reason>"        reject it, with the reason (it teaches the verifier)
+#   vigilantes applied <id>                  the owner applied it: the before/after check starts
+#   vigilantes mode talk|silent              talk: announce findings at advice and above; silent: only critical
+#   vigilantes note "<operator fact>"        a fact the verifier must respect
+#   vigilantes probes [state]                the probes (active, pending, rejected, retired)
+#   vigilantes approve <probe> | retire <probe>
+#   vigilantes ask "<question>" [--wait <s>] a question to the LLM (default wait 120 s); the exchanges of the last
+#                                            two hours go with it, as a conversation
+#   vigilantes forget                        start a new conversation: the model forgets the earlier questions
+#   vigilantes gpu status|acquire|yield [--wait]|release|resume
+#   vigilantes pause | resume                stop and restart the probes and the LLM work; observation goes on
+#   vigilantes build [--cpus <list>]         a vgbuild run (only in a window without HAMMER2 tests)
+#
+# The commands that write need write access to the database (root). Exit codes: 0 done; 1 error; 2 no such
+# item or wrong state; 64 usage; 69 not available yet; 77 no permission.
+set -eu
+
+CONF=${VIGILANTES_CONF:-/usr/local/etc/rc.conf.d/vigilantes}
+# shellcheck disable=SC1090
+[ -r "$CONF" ] && . "$CONF"
+LIB=${VIGILANTES_LIB:-/usr/local/vigilantes/host}
+DB=${VIGILANTES_DB:-${vigilantes_db:-/var/db/vigilantes}}
+RUNDIR=${VIGILANTES_RUNDIR:-/var/run/vigilantes}
+PGREP=${VIGILANTES_PGREP:-pgrep}
+EXEC=${VIGILANTES_EXEC:-$LIB/vigilantes-exec}
+GPU=${VIGILANTES_GPU:-$LIB/vigilantes-gpu}
+SUP=${VIGILANTES_SUP:-$LIB/vigilantes-supervisor}
+BUILD=${VIGILANTES_BUILD:-$LIB/../jail/build.sh}
+CPUSET=${vigilantes_cpuset:-14-15}
+export VIGILANTES_DB="$DB" VIGILANTES_RUNDIR="$RUNDIR"
+
+usage() { sed -n '7,24p' "$0" | sed 's/^# \{0,1\}//'; exit 64; }
+die() { c=$1; shift; echo "vigilantes: $*" >&2; exit "$c"; }
+now() { date +%s; }
+jesc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr -d '\000-\037'; }
+
+# writable <dir>: create it, or say that the command needs root
+writable() {
+	mkdir -p "$DB/$1" 2>/dev/null || true
+	[ -w "$DB/$1" ] || die 77 "no write access to $DB/$1: run it as root"
+}
+
+# put <file> <content>: through a temporary file and rename(2)
+put() { printf '%s\n' "$2" >|"$1.tmp.$$" && mv -f "$1.tmp.$$" "$1"; }
+
+db_check() {
+	[ -e "$DB/.vigilantes-db" ] || die 69 "the database $DB is not mounted (is the pool imported?)"
+}
+
+valid_id() {	# a suggestion id: s- and safe characters only
+	printf '%s\n' "$1" | grep -Eq '^s-[A-Za-z0-9_.-]{1,64}$' || die 64 "bad suggestion id: $1"
+}
+
+decision() {	# the decision on a suggestion, empty while open
+	[ -e "$DB/decisions/$1.json" ] || return 0
+	sed -n 's/.*"decision": "\([a-z]*\)".*/\1/p' "$DB/decisions/$1.json"
+}
+
+sevrank() { case "$1" in critical) echo 0 ;; warning) echo 1 ;; advice) echo 2 ;; *) echo 3 ;; esac; }
+
+# open suggestions: "<rank>\t<id>\t<title line>"
+open_suggestions() {
+	for f in "$DB"/suggestions/*.json; do
+		[ -e "$f" ] || continue
+		id=$(basename "$f" .json)
+		[ -z "$(decision "$id")" ] || continue
+		t=$(head -n 1 "$DB/suggestions/$id.md" 2>/dev/null | sed 's/^# //')
+		[ -n "$t" ] || t="(no summary)"
+		printf '%s\t%s\t%s\n' "$(sevrank "${t%% *}")" "$id" "$t"
+	done | sort -t "$(printf '\t')" -k1,1n -k2,2
+}
+
+cmd=${1:-status}
+[ $# -gt 0 ] && shift
+case "$cmd" in
+status)
+	# daemon(8) writes its pid file 0600 for root: an unprivileged user finds the supervisor by its title
+	if { [ -r "$RUNDIR/daemon.pid" ] && ps -p "$(cat "$RUNDIR/daemon.pid")" >/dev/null 2>&1; } ||
+	    $PGREP -q -f '^daemon: vigilantes\[' 2>/dev/null; then
+		echo "service:   running"
+	else
+		echo "service:   not running"
+	fi
+	if [ ! -e "$DB/.vigilantes-db" ]; then
+		echo "database:  $DB not mounted (is the pool imported?)"
+		exit 0
+	fi
+	echo "database:  $DB"
+	m=$(cat "$DB/state/mode" 2>/dev/null || true)
+	if [ -z "$m" ]; then
+		echo "mode:      not chosen yet: show new findings now, or keep monitoring silently?"
+		echo "           answer with: vigilantes mode talk | vigilantes mode silent"
+	else
+		echo "mode:      $m"
+	fi
+	[ "$(cat "$DB/state/paused" 2>/dev/null || echo 0)" = 1 ] && echo "paused:    yes (observation goes on)"
+	hb=$(cat "$DB/heartbeat" 2>/dev/null || echo 0)
+	case "$hb" in ""|*[!0-9]*) hb=0 ;; esac
+	if [ "$hb" = 0 ]; then echo "llm side:  no heartbeat yet"; else echo "llm side:  heartbeat $(($(now) - hb)) s ago"; fi
+	if [ -x "$GPU" ] || [ -r "$GPU" ]; then echo "gpu:       $(sh "$GPU" status 2>&1 | head -n 1)"; fi
+	n=$(open_suggestions | wc -l | tr -d ' ')
+	c=$(open_suggestions | awk -F '\t' '$1 == 0' | wc -l | tr -d ' ')
+	echo "inbox:     $n open suggestions ($c critical)"
+	echo "probes:    $(sh "$EXEC" list 2>/dev/null | awk '{ n[$1]++ } END { for (s in n) printf "%s %d  ", s, n[s] }')"
+	cut=$(($(now) - 86400))
+	for f in "$DB"/notices/*.json; do
+		[ -e "$f" ] || continue
+		e=$(basename "$f" | cut -d . -f 1)
+		[ "$e" -ge "$cut" ] || continue
+		l=$(sed -n 's/.*"level": "\([a-z]*\)".*/\1/p' "$f")
+		case "$l" in critical|warning) echo "notice:    $(date -r "$e" '+%d/%m %H:%M') $l: $(sed -n 's/.*"text": "\(.*\)"}$/\1/p' "$f")" ;; esac
+	done
+	exit 0 ;;
+inbox)
+	db_check
+	open_suggestions | cut -f 2- | sed 's/\t/  /'
+	exit 0 ;;
+show)
+	[ $# = 1 ] || usage
+	db_check; valid_id "$1"
+	[ -e "$DB/suggestions/$1.json" ] || die 2 "no suggestion $1"
+	if [ -r "$DB/suggestions/$1.md" ]; then cat "$DB/suggestions/$1.md"; else cat "$DB/suggestions/$1.json"; fi
+	d=$(decision "$1")
+	echo
+	echo "decision: ${d:-open}"
+	[ ! -e "$DB/applied/$1.json" ] || echo "applied: yes, the before/after check is running"
+	exit 0 ;;
+accept|reject)
+	db_check
+	if [ "$cmd" = accept ]; then [ $# = 1 ] || usage; reason=""; else [ $# = 2 ] || usage; reason=$2; fi
+	valid_id "$1"
+	[ "$cmd" = accept ] || [ -n "$reason" ] || die 64 "a rejection needs its reason"
+	[ -e "$DB/suggestions/$1.json" ] || die 2 "no suggestion $1"
+	[ -z "$(decision "$1")" ] || die 2 "$1 is already decided: $(decision "$1")"
+	writable decisions
+	put "$DB/decisions/$1.json" "{\"id\": \"$1\", \"decision\": \"$cmd\", \"reason\": \"$(jesc "$reason")\", \"epoch\": $(now)}"
+	echo "$1: ${cmd}ed" ;;
+applied)
+	[ $# = 1 ] || usage
+	db_check; valid_id "$1"
+	[ "$(decision "$1")" = accept ] || die 2 "$1 is not accepted"
+	[ ! -e "$DB/applied/$1.json" ] || die 2 "$1 is already marked as applied"
+	writable applied
+	put "$DB/applied/$1.json" "{\"id\": \"$1\", \"epoch\": $(now)}"
+	echo "$1: applied; the before/after check starts" ;;
+mode)
+	[ $# = 1 ] || usage
+	case "$1" in talk|silent) ;; *) usage ;; esac
+	db_check; writable state
+	put "$DB/state/mode" "$1"
+	echo "mode: $1" ;;
+note)
+	[ $# = 1 ] && [ -n "$1" ] || usage
+	db_check; writable facts
+	e=$(now); n=0
+	while [ -e "$DB/facts/$e.$n.json" ]; do n=$((n + 1)); done
+	put "$DB/facts/$e.$n.json" "{\"epoch\": $e, \"fact\": \"$(jesc "$1")\"}"
+	echo "noted" ;;
+probes)
+	db_check
+	if [ $# = 1 ]; then sh "$EXEC" list | awk -v s="$1" '$1 == s'; else sh "$EXEC" list; fi
+	exit 0 ;;
+approve|retire)
+	[ $# = 1 ] || usage
+	db_check
+	exec sh "$EXEC" "$cmd" "$1" ;;
+ask)
+	[ $# -ge 1 ] && [ -n "$1" ] || usage
+	q=$1; shift
+	wait_s=120
+	if [ $# -gt 0 ]; then [ "$1" = --wait ] && [ $# = 2 ] || usage; wait_s=$2; fi
+	case "$wait_s" in ""|*[!0-9]*) usage ;; esac
+	db_check; writable questions
+	e=$(now); n=0
+	while [ -e "$DB/questions/q-$e-$n.json" ]; do n=$((n + 1)); done
+	qid=q-$e-$n
+	put "$DB/questions/$qid.json" "{\"id\": \"$qid\", \"epoch\": $e, \"question\": \"$(jesc "$q")\"}"
+	waited=0
+	while [ ! -e "$DB/answers/$qid.md" ] && [ "$waited" -lt "$wait_s" ]; do sleep 2; waited=$((waited + 2)); done
+	if [ -e "$DB/answers/$qid.md" ]; then cat "$DB/answers/$qid.md"; exit 0; fi
+	echo "no answer yet (the LLM may be in blind mode or busy); it will be in $DB/answers/$qid.md"
+	exit 0 ;;
+forget)
+	[ $# = 0 ] || usage
+	db_check; writable questions
+	put "$DB/questions/forget" "$(now)"
+	echo "new conversation: the earlier questions are forgotten" ;;
+gpu)
+	[ $# -ge 1 ] || usage
+	case "$1" in status|acquire|yield|release|resume) ;; *) usage ;; esac
+	exec sh "$GPU" "$@" ;;
+pause|resume)
+	[ $# = 0 ] || usage
+	db_check; writable state
+	if [ "$cmd" = pause ]; then put "$DB/state/paused" 1; else put "$DB/state/paused" 0; fi
+	echo "${cmd}d" ;;
+build)
+	cpus=$CPUSET
+	if [ $# -gt 0 ]; then [ "$1" = --cpus ] && [ $# = 2 ] || usage; cpus=$2; fi
+	printf '%s\n' "$cpus" | grep -Eq '^[0-9]+([-,][0-9]+)*$' || die 64 "bad cpu list: $cpus"
+	[ -r "$BUILD" ] || die 69 "the vgbuild jail and jail/build.sh are not there yet (Phase 0, after G0.0)"
+	echo "vgbuild run on CPUs $cpus: only in a window without HAMMER2 tests"
+	exec cpuset -l "$cpus" sh "$BUILD" ;;
+-h|--help|help) usage ;;
+*) usage ;;
+esac

@@ -1,0 +1,13 @@
+# The packages of the runtime jail (brief v5, §5.2), built in vgbuild with their dependencies.
+# nvidia-driver is not here: the Vulkan libraries come from the 620.73.04 tarball (jail/nvidia-vulkan.sh).
+ports-mgmt/pkg
+lang/python3
+# the sqlite3 module of the standard library is a package of its own on FreeBSD (vigilantesd needs it)
+databases/py-sqlite3
+# libGLX_nvidia.so.0 (the NVIDIA Vulkan ICD) is linked to libX11 and libXext even for compute: client
+# libraries only, no X server
+x11/libXext
+# the NVIDIA Vulkan ICD creates its instance through EGL: libEGL.so.1 (glvnd dispatcher), no Mesa
+graphics/libglvnd
+graphics/vulkan-tools
+misc/llama-cpp

@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: BSD-2-Clause
+#
+# denylist -- what no probe argument may name (brief v5, R2 and R11), read by host/vigilantes-exec.
+# Applied to every argument after the allowlist, whatever the command. One rule per line:
+#   path  <prefix>   the argument, or any path inside it, canonicalized (lexically, and with realpath(1)
+#                    when it exists), is the prefix or lies under it
+#   token <ERE>      the argument matches the extended regular expression anywhere
+#   ident <ident>    the disk with this ident (diskinfo -s), and its partitions, as a path or a name
+#
+# HAMMER2 work (R2): sources, objects, bench and logs; the images on ada2 and everything else on ada2; the
+# preserved images on da0; the test VM, its console and its tap.
+path	/mnt/linuxulator2/vm/hammer2
+path	/mnt/ada2p2
+path	/mnt/da0p2/Backup/vm/hammer2-immagini
+token	h2prova
+token	(^|/)nmdm18[AB]?$
+token	(^|/)tap16$
+path	/dev/vmm
+ident	EXAMPLE0SERIAL
+token	(^|/)ada2(p[0-9]+|s[0-9]+[a-h]?)?$
+# Widevine and the NVIDIA libraries of nv-sglrun, and the Ubuntu chroot (R11)
+path	/compat/linux
+path	/mnt/da0p2/Backup/compat/noble
+token	(^|/)noble(/|$)
+# The trees of the other work, which probes have no reason to read
+path	/usr/src
+path	/usr/obj

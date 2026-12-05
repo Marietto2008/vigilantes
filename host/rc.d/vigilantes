@@ -1,0 +1,99 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+#
+# PROVIDE: vigilantes
+# REQUIRE: LOGIN zfs jail
+# KEYWORD: shutdown
+#
+# rc.d/vigilantes -- the Vigilantes service (brief v5, §7.1): the supervisor under daemon -r, on the
+# Vigilantes cpuset, and the jails of its jail.conf. Configuration in /usr/local/etc/rc.conf.d/vigilantes.
+# Without the database (pool not imported) the service does not start, and says so (Phase 2 gate).
+# It never loads nvidia.ko and never takes the GPU itself: vigilantes-gpu does, by its boot policy.
+
+. /etc/rc.subr
+
+name=vigilantes
+rcvar=vigilantes_enable
+desc="Vigilantes, the local LLM sentinel"
+
+load_rc_config $name
+
+: ${vigilantes_enable:=NO}
+: ${vigilantes_cpuset:=14-15}
+: ${vigilantes_db:=/var/db/vigilantes}
+: ${vigilantes_jails:=vigilantes vgsbx}
+: ${vigilantes_jailconf:=/usr/local/etc/vigilantes/jail.conf}
+: ${vigilantes_home:=/usr/local/vigilantes}
+
+pidfile=/var/run/vigilantes/daemon.pid
+supervisor_pidfile=/var/run/vigilantes/supervisor.pid
+command=/usr/sbin/daemon
+command_args="-r -R 10 -P ${pidfile} -p ${supervisor_pidfile} -t vigilantes -o /var/log/vigilantes/supervisor.log \
+/usr/bin/cpuset -l ${vigilantes_cpuset} /bin/sh ${vigilantes_home}/host/vigilantes-supervisor run"
+
+start_precmd=vigilantes_precmd
+start_postcmd=vigilantes_postcmd
+stop_postcmd=vigilantes_stop_postcmd
+
+vigilantes_precmd()
+{
+	mkdir -p /var/run/vigilantes /var/log/vigilantes
+	# On this host zroot2 is imported at login, after rc: the supervisor starts anyway, waits for the
+	# database and starts the jails when it appears (2026-12-03)
+	if [ ! -e "${vigilantes_db}/.vigilantes-db" ]; then
+		warn "the database ${vigilantes_db} is not mounted yet: the supervisor waits for the pool"
+	fi
+	# the jails before the supervisor (C11, 2026-12-05): started after it, its first watchdog saw a jail still
+	# being created as gone, and the jailprep of its revive unmounted the fresh mounts (a jail without /bin)
+	vigilantes_jails_start
+	return 0
+}
+
+vigilantes_jails_start()
+{
+	if [ ! -e "${vigilantes_db}/.vigilantes-db" ]; then
+		echo pending > /var/run/vigilantes/jails
+		info "the jails ${vigilantes_jails} start when the database is mounted"
+		return 0
+	fi
+	echo started > /var/run/vigilantes/jails
+	if [ -r "${vigilantes_jailconf}" ]; then
+		if /bin/sh "${vigilantes_home}/host/vigilantes-jailprep"; then
+			# jail -c takes ONE jail name: more names are read as parameters (2026-12-02)
+			for _j in ${vigilantes_jails}; do
+				/usr/bin/cpuset -l "${vigilantes_cpuset}" /usr/sbin/jail -f "${vigilantes_jailconf}" -c "${_j}" ||
+				    warn "the jail ${_j} did not start: blind mode"
+			done
+		else
+			warn "the jails cannot be prepared: blind mode"
+		fi
+	else
+		info "no ${vigilantes_jailconf}: running without jails (collectors and probes only)"
+	fi
+}
+
+vigilantes_postcmd()
+{
+	[ "$(cat /var/run/vigilantes/jails 2>/dev/null)" = started ] || return 0
+	/bin/sh "${vigilantes_home}/host/vigilantes-gpu" boot || true
+}
+
+vigilantes_stop_postcmd()
+{
+	local _j _r
+	[ -r "${vigilantes_jailconf}" ] || return 0
+	# in reverse order: vgsbx mounts a directory of the vigilantes jail. If the jail's own shutdown fails
+	# (C11, 2026-12-05: rc.shutdown was killed while waiting for vigilantesd, and jail -r left the jail
+	# running), the jail is removed without it (-R)
+	_r=
+	for _j in ${vigilantes_jails}; do _r="${_j} ${_r}"; done
+	for _j in ${_r}; do
+		/usr/sbin/jls -j "${_j}" jid >/dev/null 2>&1 || continue
+		if ! /usr/sbin/jail -f "${vigilantes_jailconf}" -r "${_j}" >/dev/null 2>&1; then
+			warn "the jail ${_j} did not stop cleanly: removed without its shutdown (jail -R)"
+			/usr/sbin/jail -f "${vigilantes_jailconf}" -R "${_j}" >/dev/null 2>&1 || warn "the jail ${_j} could not be removed"
+		fi
+	done
+}
+
+run_rc_command "$1"

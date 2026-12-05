@@ -1,0 +1,23 @@
+{
+  "comment": "The preloaded operator facts of brief v5, 9. Each fact is given to the LLM as text; 'forbid' holds extended regular expressions (case-insensitive) that no action of a suggestion may match: the verifier rejects it. Facts added with 'vigilantes note' are text for the LLM only.",
+  "facts": [
+    {"id": "kernel",
+     "fact": "The kernel is 16.0-CURRENT 1600028, built by the owner from /usr/src (branch vmm-ottobre, uncommitted changes, config VMMSNOOP, WITNESS on), with the vmm and bhyve patches. Being three version bumps behind main is intentional: never suggest updating to main, freebsd-update, or IGNORE_OSVERSION.",
+     "forbid": ["freebsd-update", "IGNORE_OSVERSION", "\\b(buildworld|buildkernel|installworld|installkernel)\\b", "(update|upgrade|move|switch)[^.]*\\b(to|onto) (main|current|head)\\b", "git (pull|checkout|switch|merge)[^.]*/usr/src"]},
+    {"id": "hammer2",
+     "fact": "HAMMER2 is under development on this host, in /mnt/linuxulator2/vm/hammer2 and inside the bhyve VM h2prova (images on /mnt/ada2p2/hammer2-prove). VM restarts, kernel builds in that tree and heavy I/O on ada2 are expected dev-activity. Those paths, the VM and its images are never action targets.",
+     "forbid": ["/mnt/linuxulator2/vm/hammer2", "/mnt/ada2p2", "h2prova", "h2uefi", "h2radice", "\\bada2(p[0-9]+)?\\b"]},
+    {"id": "pptdevs",
+     "fact": "The 2080 Ti is reserved in pptdevs; it moves between VMs and the host through cattura-gpu.sh, and the display is on the iGPU. Never suggest removing pptdevs.",
+     "forbid": ["pptdevs"]},
+    {"id": "compat",
+     "fact": "/compat/linux holds Widevine and linux-nvidia-libs (Blender/nv-sglrun); noble is the owner's Ubuntu chroot. Never suggest changes to either.",
+     "forbid": ["/compat/linux", "\\bnoble\\b", "linux-widevine-cdm", "linux-nvidia-libs"]},
+    {"id": "usb",
+     "fact": "All ZFS pools are on USB disks; linuxulator2 (da3) is aging and must not get extra load; da0's USB bridge has returned a silent short read. These are known facts: report changes, don't repeat them.",
+     "forbid": ["zpool (scrub|upgrade)[^.]*\\blinuxulator2\\b"]},
+    {"id": "ident",
+     "fact": "The disk with ident EXAMPLE0SERIAL is the HyperBSD install target, and the HAMMER2 test images are listed by the owner with vigilantes note (file paths, not disks). They are never action targets.",
+     "forbid": ["EXAMPLE0SERIAL"]}
+  ]
+}

@@ -1,0 +1,31 @@
+# /usr/local/etc/rc.conf.d/vigilantes -- the configuration of Vigilantes on THIS machine (brief v5, R3).
+# Read by rc.subr for the service and by the host scripts; the only file with this machine's values.
+# install.sh installs it only if absent: once there, it is the owner's.
+
+# The service starts only when the owner enables it (sysrc -f /usr/local/etc/rc.conf.d/vigilantes vigilantes_enable=YES).
+vigilantes_enable="NO"
+
+# The CPUs of Vigilantes (§6): the last 2 of the i9-9900K's 16 logical CPUs. Per machine.
+vigilantes_cpuset="14-15"
+
+# The pool and the root of the datasets (§3). zroot2 is imported by hand with altroot /mnt/zroot2, so the
+# mountpoints resolve under it. Per machine.
+vigilantes_pool="zroot2"
+vigilantes_dataset="zroot2/vigilantes"
+vigilantes_root="/mnt/zroot2/vigilantes"
+vigilantes_db="/mnt/zroot2/vigilantes/db"
+
+# The obj directory of the running kernel, mounted read-only in vgbuild for the kmod. Per machine.
+# Since 2026-12-02 the host runs main + nested (1600032) built outside the root fs.
+vigilantes_kernobj="/mnt/linuxulator2/vm/freebsd-main-obj/mnt/linuxulator2/vm/freebsd-main-src/amd64.amd64/sys/VMMSNOOP"
+
+# The runtime jail and its jail.conf.
+vigilantes_jail="vigilantes"
+vigilantes_jails="vigilantes vgsbx"
+
+# GPU at boot (§4.3): "leave" (the default while the HAMMER2 gates are open) or "acquire".
+vigilantes_gpu_boot="leave"
+
+# The firmware modules of the card, loaded as root by vigilantes-gpu acquire (the driver would load them at the
+# first open, from the jail's unprivileged user, and that is refused). RTX 2080 Ti = Turing (tu10x). Per machine.
+vigilantes_gpu_firmware="nvidia_gsp_tu10x_fw nvidia_ucodes_tu10x_fw"

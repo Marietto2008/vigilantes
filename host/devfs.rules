@@ -1,0 +1,22 @@
+# /usr/local/etc/vigilantes/devfs.rules -- the devfs rulesets of the Vigilantes jails (brief v5, §5.1),
+# applied at runtime by rc.d/vigilantes with devfs(8): /etc/devfs.rules is not touched (R3). Same layout as
+# devfs.rules(5), but numbers instead of the $devfsrules_* names, because devfs(8) does not resolve an
+# include inside an included ruleset: 1 hide all, 2 unhide basic, 3 unhide login (the standard ones of
+# /etc/defaults/devfs.rules). The numbers must match devfs_ruleset in jail.conf; 4, 7 and 10 are taken.
+
+# the runtime: the standard jail rules, and the NVIDIA devices
+[vigilantes=61]
+add include 1
+add include 2
+add include 3
+add path 'nvidia*' unhide
+
+# the sandbox: the basic devices only
+[vgsbx=62]
+add include 1
+add include 2
+
+# the builds: the basic devices only
+[vgbuild=63]
+add include 1
+add include 2

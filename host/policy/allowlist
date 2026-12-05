@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: BSD-2-Clause
+#
+# allowlist -- the commands a Vigilantes probe may run (brief v5, §8), read by host/vigilantes-exec.
+# One command per line, fields separated by TABs:
+#   path        absolute path of the program; argv[0] must be exactly this
+#   privilege   none (runs as vgprobe) or root (runs only after `vigilantes approve`)
+#   maxargs     maximum number of arguments after argv[0]
+#   subcmds     comma-separated list the first argument must be one of, or - for none
+#   argre       extended regular expression every other argument must match as a whole
+# Write subcommands are absent on purpose (zfs set/destroy, zpool clear/scrub, bectl activate, ...): what is
+# not listed is refused. No sysctl argument may contain '='. Each command was checked against its man page;
+# "VERIFY as vgprobe" in docs/vigilantes-exec.md lists the ones still to be run as vgprobe on the host.
+/sbin/sysctl	none	16	-	^(-[bdehNnoqtx]+|[a-z][a-z0-9_.%-]*)$
+/usr/bin/vmstat	none	6	-	^(-[afimPsz]+|-[cw]|[0-9]{1,4})$
+/usr/sbin/iostat	none	12	-	^(-[CdhIKnTxz]+|-[cw]|[0-9]{1,4}|(ada|nda|nvd|da|cd)[0-9]{1,3})$
+/usr/bin/netstat	none	8	-	^(-[46AabdhiLlmnrsWx]+|-[fIp]|inet6?|unix|tcp|udp|[a-z]{2,10}[0-9]{0,3})$
+/usr/bin/sockstat	none	4	-	^-[46cijlLnPqSsUuv]+$
+/bin/ps	none	8	-	^(-[AaCcdfHhjlmrSTuvwXxZ]+|-[Oop]|[a-z%]+(,[a-z%]+)*|[0-9]{1,7})$
+/usr/bin/top	none	8	-	^(-[abHIjSstz]+|-[dosU]|[a-z]{1,8}|[0-9]{1,4})$
+/usr/sbin/swapinfo	none	2	-	^-[ghkmh]+$
+/bin/df	none	6	-	^(-[ghHiklmPT]+|-t|[a-z0-9,]+|/[A-Za-z0-9_./-]*)$
+/usr/bin/uptime	none	0	-	^$
+/usr/bin/uname	none	2	-	^-[abiKmnoprsUv]+$
+/bin/freebsd-version	none	2	-	^-[kru]+$
+/sbin/kldstat	none	3	-	^(-[hqv]+|-[imn]|[a-z0-9_.]{1,64})$
+/sbin/dmesg	none	1	-	^-a$
+/usr/sbin/gstat	none	6	-	^(-[abcdop]+|-I|-f|[0-9]{1,4}(ms|s|us)?|\^?[a-z0-9]{1,12}\$?)$
+/usr/sbin/devinfo	none	3	-	^-[ruv]+$
+/usr/sbin/jls	none	6	-	^(-[dhNnqsv]+|-j|[a-z0-9_.]{1,32})$
+/usr/bin/procstat	none	8	-	^(-[abcefhHijklnrSstvx]+|-w|[0-9]{1,7}|-a)$
+/usr/sbin/pciconf	none	2	-	^(-l[bcev]*|pci[0-9]+:[0-9]+:[0-9]+:[0-9]+|[a-z]+[0-9]+)$
+/sbin/zpool	none	8	status,list,iostat,get	^(-[gHLPpTvxy]+|-o|[a-z0-9_.,:]{1,64}|[0-9]{1,4})$
+/sbin/zfs	none	10	list,get	^(-[dHpr]+|-[ostS]|[0-9]{1,3}|[a-zA-Z0-9_.,:@/-]{1,128})$
+/sbin/bectl	root	3	list	^-[aDHs]+$
+/sbin/nvmecontrol	root	4	identify,logpage	^(-[pvx]|[0-9]{1,3}|nvme[0-9]{1,2}(ns[0-9]{1,2})?)$
+/sbin/camcontrol	root	2	identify,inquiry	^(ada|da)[0-9]{1,2}$
+/usr/local/sbin/smartctl	root	4	-	^(-[aijxH]+|/dev/(ada|nvme|da)[0-9]{1,2})$
+/usr/sbin/bhyvectl	root	2	-	^(--get-stats|--vm=[A-Za-z0-9_.-]{1,32})$

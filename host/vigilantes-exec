@@ -1,0 +1,433 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+#
+# vigilantes-exec -- the only executor of Vigilantes (brief v5, §7.1 and §8). The jail proposes probes; this
+# host-side code, deterministic and reviewed, validates each proposal again and runs it. LLM output is
+# untrusted (R6): a proposal that is not exactly what this file accepts is refused, with the reason.
+#
+# Usage:
+#   vigilantes-exec validate <spec.json>   check one spec; print "ok" or the reasons; exit 0 or 65
+#   vigilantes-exec intake                 move the proposals of the outbox: refused ones to rejected/ (with
+#                                          a .reason), root probes to pending/, the others to active/
+#   vigilantes-exec approve <id>           a pending root probe becomes active; its exact argv is pinned
+#   vigilantes-exec retire <id>            an active probe goes to retired/
+#   vigilantes-exec run <id>               run one active probe now
+#   vigilantes-exec tick                   run every active probe whose interval has passed (from the service)
+#   vigilantes-exec list                   the probes and their state
+#
+# A probe runs as
+#   env -i PATH=<base> timeout -s KILL <max_runtime_s> limits -t <max_runtime_s> -v <mem> chroot -n -u vgprobe / argv
+# through xargs -0 -x -n 64 (FreeBSD's -x needs -n; 64 is more than any allowed argv, so a longer one makes
+# xargs stop instead of splitting it): no shell, no inherited environment, no new privileges. A root probe runs without the
+# chroot -u, only after `approve`, and only with the argv approved byte for byte. Its output, cut at
+# max_output_bytes, goes to <spool>/probes/<id>/<epoch>.json through a temporary file and rename(2).
+#
+# Directories: VIGILANTES_DB (default /var/db/vigilantes): outbox/probes/ (written by the jail), probes/
+# {active,pending,rejected,retired}/, probes/approved/, probes/last/; VIGILANTES_SPOOL (default <db>/spool);
+# VIGILANTES_POLICY (default /usr/local/etc/vigilantes): allowlist, denylist.
+#
+# Exit codes: 0 done; 1 error; 65 spec refused; 64 usage.
+set -eu
+export LC_ALL=C
+
+DB=${VIGILANTES_DB:-/var/db/vigilantes}
+SPOOL=${VIGILANTES_SPOOL:-$DB/spool}
+POLICY=${VIGILANTES_POLICY:-/usr/local/etc/vigilantes}
+OUTBOX=${VIGILANTES_OUTBOX:-$DB/outbox/probes}
+PROBES=$DB/probes
+PROBE_USER=${VIGILANTES_PROBE_USER:-vgprobe}
+PROBE_MEM=${VIGILANTES_PROBE_MEM:-256m}
+SAFE_PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin
+MAX_ACTIVE=${VIGILANTES_MAX_PROBES:-64}
+MAX_SPEC_BYTES=8192
+# for the tests: how a probe is started (default: as documented above), and the disks by ident
+RUNNER=${VIGILANTES_EXEC_RUNNER:-}
+DISKIDENT=${VIGILANTES_DISKIDENT:-}
+REQUIRE_ROOT_OWNED=${VIGILANTES_REQUIRE_ROOT_OWNED:-1}
+
+usage() { sed -n '7,25p' "$0" | sed 's/^# \{0,1\}//'; exit 64; }
+die() { echo "vigilantes-exec: $*" >&2; exit 1; }
+
+# ------------------------------------------------------------------ JSON
+# parse <file>: the spec as lines "key<TAB>value" and "argv<TAB>value" (one per element, in order), or
+# "ERR<TAB>reason". The grammar is a flat object: string, non-negative integer, or array of strings for
+# argv only. Strings may not hold control characters; the only escapes are \" \\ \/. Duplicate keys and
+# unknown keys are refused here; values are checked by validate.
+parse() {
+	awk -v RS='\001' '
+	function fail(m) { print "ERR\t" m; bad = 1; exit 65 }
+	function ws() { while (p <= n && index(" \t\r\n", substr(s, p, 1)) > 0) p++ }
+	function str(   c, v) {
+		if (substr(s, p, 1) != "\"") fail("string expected at " p)
+		p++; v = ""
+		while (p <= n) {
+			c = substr(s, p, 1)
+			if (c == "\"") { p++; return v }
+			if (c == "\\") {
+				c = substr(s, p + 1, 1)
+				if (c != "\"" && c != "\\" && c != "/") fail("escape \\" c " not allowed")
+				v = v c; p += 2; continue
+			}
+			if (c ~ /[\001-\037\177]/) fail("control character in a string")
+			v = v c; p++
+		}
+		fail("unterminated string")
+	}
+	function num(   v) {
+		v = ""
+		while (p <= n && substr(s, p, 1) ~ /[0-9]/) { v = v substr(s, p, 1); p++ }
+		if (v == "" || length(v) > 9 || (length(v) > 1 && substr(v, 1, 1) == "0")) fail("bad number")
+		return v + 0
+	}
+	BEGIN { known = " id purpose question argv interval_s privilege max_runtime_s max_output_bytes parser " }
+	{
+		s = $0; n = length(s); p = 1
+		ws(); if (substr(s, p, 1) != "{") fail("object expected"); p++
+		ws()
+		if (substr(s, p, 1) == "}") fail("empty object")
+		for (;;) {
+			ws(); k = str()
+			if (index(known, " " k " ") == 0) fail("unknown key " k)
+			if (k in seen) fail("duplicate key " k)
+			seen[k] = 1
+			ws(); if (substr(s, p, 1) != ":") fail("colon expected after " k); p++
+			ws()
+			c = substr(s, p, 1)
+			if (k == "argv") {
+				if (c != "[") fail("argv must be an array"); p++
+				ws(); na = 0
+				if (substr(s, p, 1) == "]") fail("argv is empty")
+				for (;;) {
+					ws(); out[++no] = "argv\t" str(); na++
+					ws(); c = substr(s, p, 1); p++
+					if (c == "]") break
+					if (c != ",") fail("comma expected in argv")
+				}
+			} else if (c == "\"") {
+				out[++no] = k "\t" str()
+			} else if (c ~ /[0-9]/) {
+				out[++no] = k "\t" num()
+			} else
+				fail("bad value for " k)
+			ws(); c = substr(s, p, 1); p++
+			if (c == "}") break
+			if (c != ",") fail("comma expected after " k)
+		}
+		ws(); if (p <= n) fail("data after the object")
+		for (i = 1; i <= no; i++) print out[i]
+	}' "$1"
+}
+
+field() { awk -F '\t' -v k="$1" '$1 == k { sub(/^[^\t]*\t/, ""); print; exit }' "$2"; }
+argvof() { awk -F '\t' '$1 == "argv" { sub(/^[^\t]*\t/, ""); print }' "$1"; }
+
+# ------------------------------------------------------------------ paths and the denylist
+# lexical canonical form: no ., no .., no //; a relative path is taken from /
+lexcanon() {
+	printf '%s\n' "$1" | awk -F / '{
+		n = 0
+		for (i = 1; i <= NF; i++) {
+			if ($i == "" || $i == ".") continue
+			if ($i == "..") { if (n > 0) n--; continue }
+			c[++n] = $i
+		}
+		o = ""; for (i = 1; i <= n; i++) o = o "/" c[i]
+		print (o == "" ? "/" : o)
+	}'
+}
+
+under() {	# under <path> <prefix>
+	case "$1" in "$2"|"$2"/*) return 0 ;; esac
+	return 1
+}
+
+# the names of the disks with a denied ident: "ada2" etc.
+denied_disks() {
+	if [ -n "$DISKIDENT" ]; then
+		printf '%s\n' "$DISKIDENT" | tr ' ' '\n' | awk -F = -v id="$1" '$2 == id { print $1 }'
+		return
+	fi
+	for d in $(sysctl -n kern.disks 2>/dev/null); do
+		i=$(diskinfo -s "/dev/$d" 2>/dev/null || true)
+		[ "$i" = "$1" ] && echo "$d"
+	done
+	return 0
+}
+
+# deny <arg>: print the reason if a rule of the denylist names the argument
+deny() {
+	a=$1
+	cands=""
+	case "$a" in
+	/*) cands=$a ;;
+	*/*) cands=/${a#*/} ;;
+	esac
+	case "$a" in *=/*) cands="$cands
+/${a#*=/}" ;; esac
+	while IFS='	' read -r kind val; do
+		case "$kind" in
+		path)
+			[ -n "$cands" ] || continue
+			printf '%s\n' "$cands" | while IFS= read -r c; do
+				[ -n "$c" ] || continue
+				l=$(lexcanon "$c")
+				r=$(realpath -q "$c" 2>/dev/null || true)
+				if under "$l" "$val" || { [ -n "$r" ] && under "$r" "$val"; }; then
+					echo "argument $a is under $val"
+					break
+				fi
+			done ;;
+		token)
+			if printf '%s\n' "$a" | grep -Eq -- "$val"; then echo "argument $a matches $val"; fi ;;
+		ident)
+			for d in $(denied_disks "$val"); do
+				if printf '%s\n' "$a" | grep -Eq -- "(^|/)${d}([ps][0-9]+[a-h]?)?\$"; then
+					echo "argument $a names disk $d (ident $val)"
+				fi
+			done ;;
+		esac
+	done <<EOF
+$(grep -v '^#' "$POLICY/denylist" | grep -v '^[[:space:]]*$')
+EOF
+}
+
+# ------------------------------------------------------------------ validation
+# validate_parsed <parsed> <reasons>: append one line per problem
+validate_parsed() {
+	pf=$1; rf=$2
+	if grep -q '^ERR	' "$pf"; then field ERR "$pf" >>"$rf"; return; fi
+	for k in id purpose question argv interval_s privilege max_runtime_s max_output_bytes; do
+		grep -q "^$k	" "$pf" || echo "missing $k" >>"$rf"
+	done
+	id=$(field id "$pf")
+	printf '%s\n' "$id" | grep -Eq '^p-[0-9]{8}-[0-9]{4}$' || echo "bad id" >>"$rf"
+	q=$(field question "$pf")
+	printf '%s\n' "$q" | grep -Eq '^c-[0-9]{4,}: .{3,}' ||
+	    echo "question must state the question it answers (c-NNNN: ...)" >>"$rf"
+	[ "$(field purpose "$pf" | wc -c)" -le 301 ] || echo "purpose longer than 300" >>"$rf"
+	[ "$(printf '%s' "$q" | wc -c)" -le 300 ] || echo "question longer than 300" >>"$rf"
+	pa=$(field parser "$pf")
+	[ -z "$pa" ] || printf '%s\n' "$pa" | grep -Eq '^a-[0-9]{8}-[0-9]{4}$' || echo "bad parser" >>"$rf"
+	numin() {	# numin <key> <min> <max>
+		v=$(field "$1" "$pf")
+		case "$v" in ""|*[!0-9]*) echo "$1 must be a number" >>"$rf"; return ;; esac
+		[ "$v" -ge "$2" ] && [ "$v" -le "$3" ] || echo "$1 out of range $2..$3" >>"$rf"
+	}
+	numin interval_s 15 86400
+	numin max_runtime_s 1 60
+	numin max_output_bytes 1 262144
+	priv=$(field privilege "$pf")
+	case "$priv" in none|root) ;; *) echo "privilege must be none or root" >>"$rf" ;; esac
+
+	argvof "$pf" >|"$pf.argv"
+	nargs=$(($(wc -l <"$pf.argv") - 1))
+	prog=$(head -n 1 "$pf.argv")
+	rule=$(grep -v '^#' "$POLICY/allowlist" | awk -F '\t' -v p="$prog" '$1 == p { print; exit }')
+	if [ -z "$rule" ]; then
+		echo "program $prog is not in the allowlist" >>"$rf"
+		return
+	fi
+	rpriv=$(printf '%s\n' "$rule" | cut -f 2)
+	rmax=$(printf '%s\n' "$rule" | cut -f 3)
+	rsub=$(printf '%s\n' "$rule" | cut -f 4)
+	rre=$(printf '%s\n' "$rule" | cut -f 5)
+	[ "$priv" = "$rpriv" ] || echo "privilege $priv, but $prog needs $rpriv" >>"$rf"
+	[ "$nargs" -le "$rmax" ] || echo "$nargs arguments, at most $rmax for $prog" >>"$rf"
+	if [ "$REQUIRE_ROOT_OWNED" = 1 ]; then
+		if [ ! -f "$prog" ] || [ -L "$prog" ] || [ ! -x "$prog" ] ||
+		    [ "$(stat -f %u "$prog")" != 0 ]; then
+			echo "$prog is not an executable regular file owned by root" >>"$rf"
+		fi
+	fi
+	i=0
+	while IFS= read -r a; do
+		i=$((i + 1))
+		[ "$i" -gt 1 ] || continue
+		[ "$(printf '%s' "$a" | wc -c)" -le 256 ] || { echo "argument $i longer than 256" >>"$rf"; continue; }
+		if [ "$i" = 2 ] && [ "$rsub" != - ]; then
+			case ",$rsub," in
+			*",$a,"*) ;;
+			*) echo "subcommand $a of $prog is not allowed (only $rsub)" >>"$rf" ;;
+			esac
+		elif ! printf '%s\n' "$a" | grep -Eq -- "$rre"; then
+			echo "argument $a of $prog is not allowed" >>"$rf"
+		fi
+		case "$prog" in /sbin/sysctl) case "$a" in *=*) echo "sysctl argument with =" >>"$rf" ;; esac ;; esac
+		deny "$a" >>"$rf"
+	done <"$pf.argv"
+	if [ "$rsub" != - ] && [ "$nargs" -lt 1 ]; then echo "$prog needs a subcommand ($rsub)" >>"$rf"; fi
+	return 0
+}
+
+# check <spec> <workdir>: 0 if valid; the reasons in <workdir>/reasons
+check() {
+	spec=$1; w=$2
+	: >|"$w/reasons"
+	if [ ! -f "$spec" ] || [ -L "$spec" ]; then echo "not a regular file" >|"$w/reasons"; return 1; fi
+	if [ "$(wc -c <"$spec")" -gt "$MAX_SPEC_BYTES" ]; then echo "larger than $MAX_SPEC_BYTES bytes" >|"$w/reasons"; return 1; fi
+	parse "$spec" >|"$w/parsed" 2>/dev/null || true
+	[ -s "$w/parsed" ] || echo "ERR	unreadable" >|"$w/parsed"
+	validate_parsed "$w/parsed" "$w/reasons"
+	[ ! -s "$w/reasons" ]
+}
+
+# One work directory, its files rewritten each time: nothing to delete. The commands that use it run
+# one at a time under lockf (see the end of the file).
+workdir() { mkdir -p "$PROBES/.work"; echo "$PROBES/.work"; }
+
+# ------------------------------------------------------------------ running
+jstr() {
+	awk 'BEGIN { ORS = ""; printf "\"" }
+	{
+		gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); gsub(/\t/, "\\t"); gsub(/\r/, "\\r")
+		gsub(/[\001-\010\013\014\016-\037]/, "")
+		if (NR > 1) printf "\\n"
+		printf "%s", $0
+	}
+	END { printf "\"" }'
+}
+
+runprobe() {	# runprobe <id>
+	id=$1
+	spec=$PROBES/active/$id.json
+	[ -f "$spec" ] || die "no active probe $id"
+	w=$(workdir)
+	if ! check "$spec" "$w"; then
+		# the policy changed under an active probe: it is not run, and leaves active/
+		mv -f "$spec" "$PROBES/rejected/$id.json"
+		cp "$w/reasons" "$PROBES/rejected/$id.reason"
+		die "probe $id no longer valid, moved to rejected"
+	fi
+	priv=$(field privilege "$w/parsed")
+	rt=$(field max_runtime_s "$w/parsed")
+	maxb=$(field max_output_bytes "$w/parsed")
+	if [ "$priv" = root ]; then
+		if ! cmp -s "$w/parsed.argv" "$PROBES/approved/$id.argv"; then
+			die "root probe $id runs only with the argv approved"
+		fi
+	fi
+	t0=$(date +%s)
+	set +e
+	if [ -n "$RUNNER" ]; then
+		tr '\n' '\0' <"$w/parsed.argv" | xargs -0 -x -n 64 $RUNNER >|"$w/out" 2>|"$w/err"
+	elif [ "$priv" = root ]; then
+		tr '\n' '\0' <"$w/parsed.argv" | env -i PATH="$SAFE_PATH" xargs -0 -x -n 64 \
+		    timeout -s KILL "$rt" limits -t "$rt" -v "$PROBE_MEM" >|"$w/out" 2>|"$w/err"
+	else
+		tr '\n' '\0' <"$w/parsed.argv" | env -i PATH="$SAFE_PATH" xargs -0 -x -n 64 \
+		    timeout -s KILL "$rt" limits -t "$rt" -v "$PROBE_MEM" chroot -n -u "$PROBE_USER" / \
+		    >|"$w/out" 2>|"$w/err"
+	fi
+	rc=$?
+	set -e
+	t1=$(date +%s)
+	size=$(wc -c <"$w/out" | tr -d ' ')
+	trunc=false
+	[ "$size" -le "$maxb" ] || trunc=true
+	mkdir -p "$SPOOL/probes/$id" "$PROBES/last"
+	# one document per run: a second run in the same second (run, then tick) gets a suffix
+	name=$t0; k=0
+	while [ -e "$SPOOL/probes/$id/$name.json" ]; do k=$((k + 1)); name=$t0.$k; done
+	{
+		printf '{"id": %s, "epoch": %s, "rc": %s, "seconds": %s, "bytes": %s, "truncated": %s,\n' \
+		    "$(printf '%s' "$id" | jstr)" "$t0" "$rc" $((t1 - t0)) "$size" "$trunc"
+		printf ' "stdout": %s,\n' "$(head -c "$maxb" "$w/out" | jstr)"
+		printf ' "stderr": %s}\n' "$(head -c 4096 "$w/err" | jstr)"
+	} >|"$SPOOL/probes/$id/.$name.json.tmp"
+	mv -f "$SPOOL/probes/$id/.$name.json.tmp" "$SPOOL/probes/$id/$name.json"
+	echo "$t0" >|"$PROBES/last/$id"
+	echo "$id rc=$rc bytes=$size truncated=$trunc"
+}
+
+# ------------------------------------------------------------------ commands
+mkdirs() { mkdir -p "$PROBES/active" "$PROBES/pending" "$PROBES/rejected" "$PROBES/retired" "$PROBES/approved" "$PROBES/last"; }
+
+cmd=${1:-}
+# everything but list runs under one lock, as cattura-gpu.sh v2 does: lockf exits 75 when it times out
+case "$cmd" in
+validate|intake|approve|retire|run|tick)
+	if [ "${VIGILANTES_EXEC_LOCKED:-0}" != 1 ]; then
+		mkdir -p "$PROBES"
+		rc=0
+		VIGILANTES_EXEC_LOCKED=1 lockf -k -t "${VIGILANTES_EXEC_WAIT:-60}" "$PROBES/.lock" /bin/sh "$0" "$@" || rc=$?
+		exit $rc
+	fi ;;
+esac
+[ $# -gt 0 ] && shift
+case "$cmd" in
+validate)
+	[ $# = 1 ] || usage
+	w=$(workdir)
+	if check "$1" "$w"; then echo ok; exit 0; fi
+	cat "$w/reasons"; exit 65 ;;
+intake)
+	mkdirs
+	[ -d "$OUTBOX" ] || exit 0
+	for f in "$OUTBOX"/*.json; do
+		[ -e "$f" ] || continue
+		b=$(basename "$f" .json)
+		w=$(workdir)
+		ok=0
+		check "$f" "$w" && ok=1
+		id=$(field id "$w/parsed" 2>/dev/null || true)
+		if [ $ok = 1 ] && [ "$id" != "$b" ]; then echo "file name $b differs from id $id" >|"$w/reasons"; ok=0; fi
+		if [ $ok = 1 ] && { [ -e "$PROBES/active/$id.json" ] || [ -e "$PROBES/pending/$id.json" ] ||
+		    [ -e "$PROBES/retired/$id.json" ]; }; then
+			echo "id $id already used" >|"$w/reasons"; ok=0
+		fi
+		if [ $ok = 1 ] && [ "$(field privilege "$w/parsed")" = none ] &&
+		    [ "$(ls "$PROBES/active" | grep -c '\.json$' || true)" -ge "$MAX_ACTIVE" ]; then
+			echo "already $MAX_ACTIVE active probes" >|"$w/reasons"; ok=0
+		fi
+		if [ $ok = 1 ]; then
+			if [ "$(field privilege "$w/parsed")" = root ]; then dest=pending; else dest=active; fi
+			mv -f "$f" "$PROBES/$dest/$id.json"
+			echo "$b: $dest"
+		else
+			mv -f "$f" "$PROBES/rejected/$b.json"
+			cp "$w/reasons" "$PROBES/rejected/$b.reason"
+			echo "$b: rejected ($(head -n 1 "$w/reasons"))"
+		fi
+	done ;;
+approve)
+	[ $# = 1 ] || usage
+	mkdirs
+	f=$PROBES/pending/$1.json
+	[ -f "$f" ] || die "no pending probe $1"
+	w=$(workdir)
+	check "$f" "$w" || { cat "$w/reasons" >&2; exit 65; }
+	echo "approving $1:"; sed 's/^/  /' "$w/parsed.argv"
+	cp "$w/parsed.argv" "$PROBES/approved/$1.argv"
+	mv -f "$f" "$PROBES/active/$1.json" ;;
+retire)
+	[ $# = 1 ] || usage
+	mkdirs
+	[ -f "$PROBES/active/$1.json" ] || die "no active probe $1"
+	mv -f "$PROBES/active/$1.json" "$PROBES/retired/$1.json" ;;
+run)
+	[ $# = 1 ] || usage
+	mkdirs
+	runprobe "$1" ;;
+tick)
+	mkdirs
+	now=$(date +%s)
+	for f in "$PROBES"/active/*.json; do
+		[ -e "$f" ] || continue
+		id=$(basename "$f" .json)
+		w=$(workdir); parse "$f" >|"$w/parsed" 2>/dev/null || true
+		iv=$(field interval_s "$w/parsed")
+		last=$(cat "$PROBES/last/$id" 2>/dev/null || echo 0)
+		case "$iv" in ""|*[!0-9]*) iv=86400 ;; esac
+		[ $((now - last)) -ge "$iv" ] || continue
+		runprobe "$id" || true
+	done ;;
+list)
+	mkdirs
+	for s in active pending rejected retired; do
+		for f in "$PROBES/$s"/*.json; do
+			[ -e "$f" ] && echo "$s $(basename "$f" .json)"
+		done
+	done
+	exit 0 ;;
+*) usage ;;
+esac

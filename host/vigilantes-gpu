@@ -1,0 +1,258 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+#
+# vigilantes-gpu -- the host-side GPU manager of Vigilantes (brief v5, §4.3). Vigilantes is the
+# lowest-priority user of the RTX 2080 Ti: it takes the card only when nobody uses it and gives it back
+# on request. The card is moved between ppt and the host driver only by cattura-gpu.sh v2.
+#
+# Usage:
+#   vigilantes-gpu status
+#   vigilantes-gpu acquire [--force]   take the card (clears a hold); --force skips the kernel identity check
+#   vigilantes-gpu yield [--wait]      stop llama-server, free VRAM and /dev/nvidia*; the card stays with
+#                                      the host; sets a hold
+#   vigilantes-gpu release             yield, then cattura-gpu.sh vm (back to ppt); sets a hold
+#   vigilantes-gpu resume              clear the hold, then acquire
+#   vigilantes-gpu boot                apply vigilantes_gpu_boot ("leave", the default, or "acquire")
+#   vigilantes-gpu tick                once a minute from the service: automatic yield if a foreign process
+#                                      holds the card; acquire if allowed and the card is free
+#
+# State (VIGILANTES_RUNDIR, default /var/run/vigilantes): owner (vigilantes | -), hold (empty, "manual",
+# or "until <epoch>" after an EBUSY), mode (normal | blind <reason>). A hold survives until acquire or
+# resume; an EBUSY hold expires after 15 minutes and is never retried in a loop before that.
+#
+# Kernel identity (VIGILANTES_IDENTITY, default /usr/local/etc/vigilantes/kmod-identity): recorded when the
+# kmod is built (uname -v, uname -K, kern.bootfile, kernel sha256). If the running kernel differs, or the
+# file is missing, nvidia.ko is not loaded: blind mode, unless --force.
+#
+# Exit codes: 0 done; 1 error; 2 busy or held; 3 kmod refused or kernel identity mismatch; 64 usage.
+set -eu
+
+RUNDIR=${VIGILANTES_RUNDIR:-/var/run/vigilantes}
+IDENTITY=${VIGILANTES_IDENTITY:-/usr/local/etc/vigilantes/kmod-identity}
+CATTURA=${VIGILANTES_CATTURA:-/usr/local/vigilantes/host/cattura-gpu.sh}
+LLM_START=${VIGILANTES_LLM_START:-jexec vigilantes service vigilantes_llm onestart}
+LLM_STOP=${VIGILANTES_LLM_STOP:-jexec vigilantes service vigilantes_llm onestop}
+# the last resort when onestop does not finish (phase 2, 2026-12-04: llama-server did not exit on SIGTERM, and a
+# stopped one never does): kill its daemon first, so that daemon -r does not start it again, then llama-server
+LLM_KILL=${VIGILANTES_LLM_KILL:-jexec vigilantes sh -c 'pkill -KILL -f "[d]aemon: vigilantes_llm"; pkill -CONT -x llama-server; pkill -KILL -x llama-server'}
+LLM_STOP_S=${VIGILANTES_LLM_STOP_S:-60}
+LLM_JAIL=${VIGILANTES_LLM_JAIL:-vigilantes}
+LOG=${VIGILANTES_GPU_LOG:-/var/log/vigilantes/gpu.log}
+BUSY_HOLD_S=${VIGILANTES_BUSY_HOLD_S:-900}
+WAIT_S=${VIGILANTES_YIELD_WAIT_S:-60}
+POLICY=${vigilantes_gpu_boot:-}
+if [ -z "$POLICY" ] && [ -r /usr/local/etc/rc.conf.d/vigilantes ]; then
+	POLICY=$(sed -n 's/^vigilantes_gpu_boot="\{0,1\}\([a-z]*\)"\{0,1\}$/\1/p' /usr/local/etc/rc.conf.d/vigilantes | tail -n 1)
+fi
+POLICY=${POLICY:-leave}
+# The firmware modules of the card (vigilantes_gpu_firmware, per machine; for the RTX 2080 Ti, Turing:
+# nvidia_gsp_tu10x_fw nvidia_ucodes_tu10x_fw). With hw.nvidia.registry.EnableGpuFirmware=1 the driver loads
+# them at the first open of the device, through firmware(9) in the context of the opener: from the
+# unprivileged user of the runtime jail that is refused ("insufficient privileges to load firmware image",
+# RmInitAdapter failed, open EIO; 2026-12-03). acquire loads them here, as root, before llama-server.
+FIRMWARE=${VIGILANTES_GPU_FIRMWARE-}
+if [ -z "${VIGILANTES_GPU_FIRMWARE+set}" ] && [ -r /usr/local/etc/rc.conf.d/vigilantes ]; then
+	FIRMWARE=$(sed -n 's/^vigilantes_gpu_firmware="\{0,1\}\([a-z0-9_ ]*\)"\{0,1\}$/\1/p' /usr/local/etc/rc.conf.d/vigilantes | tail -n 1)
+fi
+KLDLOAD=${VIGILANTES_KLDLOAD:-kldload}
+
+die() { c=$1; shift; echo "vigilantes-gpu: $*" >&2; log "error $c: $*"; exit "$c"; }
+log() { mkdir -p "$(dirname "$LOG")" 2>/dev/null || true; echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >>"$LOG" 2>/dev/null || true; }
+usage() { sed -n '3,30p' "$0" | sed 's/^# \{0,1\}//'; exit 64; }
+
+mkdir -p "$RUNDIR"
+get() { [ -f "$RUNDIR/$1" ] && cat "$RUNDIR/$1" || true; }
+put() { printf '%s\n' "$2" >|"$RUNDIR/$1.tmp" && mv -f "$RUNDIR/$1.tmp" "$RUNDIR/$1"; }
+
+# ------------------------------------------------------------------ hold
+hold_active() {	# true if a hold forbids taking the card
+	h=$(get hold)
+	case "$h" in
+	"") return 1 ;;
+	"until "*)
+		[ "$(date +%s)" -lt "${h#until }" ] && return 0
+		put hold ""
+		log "EBUSY hold expired"
+		return 1 ;;
+	*) return 0 ;;
+	esac
+}
+
+# ------------------------------------------------------------------ kernel identity
+identity_now() {
+	k=$(sysctl -n kern.bootfile)
+	printf 'uname_v=%s\nuname_K=%s\nbootfile=%s\nsha256=%s\n' "$(uname -v)" "$(uname -K)" "$k" "$(sha256 -q "$k")"
+}
+
+identity_ok() {	# prints the reason when it is not
+	[ -r "$IDENTITY" ] || { echo "no recorded kmod identity ($IDENTITY): build the kmod first"; return 1; }
+	if [ "$(identity_now)" != "$(cat "$IDENTITY")" ]; then
+		echo "kernel changed since nvidia.ko was built: rebuild recommended"
+		return 1
+	fi
+	return 0
+}
+
+# ------------------------------------------------------------------ who holds /dev/nvidia*
+# Every process with a /dev/nvidia<N>, nvidiactl or nvidia-modeset open, through any devfs mount
+# (fuser and procstat -af, as in cattura-gpu.sh v2), except llama-server in the Vigilantes jail.
+holders() {
+	{
+		# shellcheck disable=SC2046
+		[ -n "$(ls /dev/nvidia* 2>/dev/null)" ] && fuser /dev/nvidia* 2>/dev/null | tr -s ' \t' '\n'
+		procstat -af 2>/dev/null | awk '$5 == "c" && $10 ~ /\/nvidia([0-9]+|ctl|-modeset)$/ { print $1 }'
+	} | sed '/^$/d' | sort -u | while read -r p; do
+		j=$(ps -o jid= -p "$p" 2>/dev/null | tr -d ' ')
+		c=$(ps -o comm= -p "$p" 2>/dev/null)
+		[ -n "$c" ] || continue
+		jn=$(jls -j "$j" name 2>/dev/null || true)
+		[ "$c" = llama-server ] && [ "$jn" = "$LLM_JAIL" ] && continue
+		echo "$p $c${jn:+ (jail $jn)}"
+	done
+}
+
+llama_running() {
+	for j in $(jls -j "$LLM_JAIL" jid 2>/dev/null); do
+		pgrep -j "$j" -x llama-server >/dev/null 2>&1 && return 0
+	done
+	return 1
+}
+
+# ------------------------------------------------------------------ actions
+acquire() {	# $1 = --force or empty
+	if [ "$(get owner)" = vigilantes ] && llama_running; then echo "already Vigilantes' card"; return 0; fi
+	if [ "${1:-}" != --force ]; then
+		if r=$(identity_ok); then :; else
+			put mode "blind $r"
+			log "acquire refused: $r"
+			die 3 "$r (blind mode; acquire --force overrides)"
+		fi
+	fi
+	h=$(holders)
+	[ -z "$h" ] || die 2 "the card is held by other processes:
+$(printf '%s\n' "$h" | sed 's/^/  /')"
+	rc=0
+	msg=$(sh "$CATTURA" host 2>&1) || rc=$?
+	case $rc in
+	0) ;;
+	2)
+		case "$msg" in
+		*"assegnata a una VM"*)
+			put hold "until $(( $(date +%s) + BUSY_HOLD_S ))"
+			log "card assigned to a VM (EBUSY): hold for ${BUSY_HOLD_S}s" ;;
+		esac
+		die 2 "cattura-gpu.sh host: busy: $msg" ;;
+	3) put mode "blind kmod refused"; die 3 "cattura-gpu.sh host: $msg" ;;
+	*) die 1 "cattura-gpu.sh host failed (rc=$rc): $msg" ;;
+	esac
+	for f in $FIRMWARE; do
+		if ! $KLDLOAD -n "$f" >/dev/null 2>&1; then
+			put mode "blind firmware $f"
+			die 3 "cannot load the firmware module $f (blind mode)"
+		fi
+	done
+	put owner vigilantes
+	put mode normal
+	sh -c "$LLM_START" >/dev/null 2>&1 || die 1 "the card is the host's but llama-server did not start ($LLM_START)"
+	log "acquired; llama-server started"
+	echo "acquired: llama-server started"
+}
+
+yield_card() {	# $1 = --wait or empty
+	if llama_running; then
+		# bounded: a llama-server that ignores SIGTERM, or is stopped, must not hang the yield (and with it the
+		# supervisor's GPU reset and the automatic yield to a VM)
+		timeout "$LLM_STOP_S" sh -c "$LLM_STOP" >/dev/null 2>&1 || true
+		if llama_running; then
+			log "llama-server still running ${LLM_STOP_S}s after onestop: killed"
+			sh -c "$LLM_KILL" >/dev/null 2>&1 || true
+		fi
+	fi
+	if [ "${1:-}" = --wait ]; then
+		t=0
+		while llama_running && [ "$t" -lt "$WAIT_S" ]; do sleep 1; t=$((t + 1)); done
+		llama_running && die 1 "llama-server still running after ${WAIT_S}s"
+	fi
+	put owner -
+	[ -n "$(get hold)" ] || put hold manual
+	log "yielded"
+	echo "yielded: llama-server stopped, the card stays with the host"
+}
+
+release() {
+	yield_card --wait
+	rc=0
+	msg=$(sh "$CATTURA" vm 2>&1) || rc=$?
+	[ "$rc" -eq 0 ] || die "$rc" "cattura-gpu.sh vm (rc=$rc): $msg"
+	log "released to ppt"
+	echo "released: the card is back to ppt"
+}
+
+status() {
+	echo "owner: $(get owner)"
+	echo "hold: $(get hold)"
+	echo "mode: $(get mode)"
+	echo "boot policy: $POLICY"
+	echo "llama-server: $(llama_running && echo running || echo stopped)"
+	if r=$(identity_ok); then echo "kernel identity: matches"; else echo "kernel identity: $r"; fi
+	h=$(holders)
+	echo "foreign holders: ${h:-none}"
+}
+
+tick() {
+	if [ "$(get owner)" = vigilantes ]; then
+		h=$(holders)
+		if [ -n "$h" ]; then
+			log "foreign process on the card, automatic yield: $(printf '%s' "$h" | tr '\n' ';')"
+			yield_card
+			return 0
+		fi
+		# The card is ours but llama-server is gone: its jail was restarted, and daemon -r went with it
+		# (phase 2, C6, 2026-12-04). Not after a host reboot: then owner is empty and the policy decides.
+		if ! llama_running && [ -n "$(jls -j "$LLM_JAIL" jid 2>/dev/null)" ]; then
+			if sh -c "$LLM_START" >/dev/null 2>&1; then
+				log "llama-server missing while the card is Vigilantes': started again"
+			else
+				log "llama-server missing while the card is Vigilantes': starting it failed"
+			fi
+		fi
+		return 0
+	fi
+	[ "$POLICY" = acquire ] || return 0
+	hold_active && return 0
+	acquire "" >/dev/null 2>&1 || true
+}
+
+# ------------------------------------------------------------------ main
+# One state-changing command at a time (phase 2, C6): a tick starting llama-server again while a release is
+# stopping it would leave the card busy for cattura-gpu.sh. The tick does not wait: it skips its turn.
+case "${1:-}" in
+acquire|yield|release|resume|boot|tick)
+	if [ -z "${VIGILANTES_GPU_LOCKED:-}" ]; then
+		mkdir -p "$RUNDIR"
+		if [ "$1" = tick ]; then w=0; else w=${VIGILANTES_GPU_LOCK_WAIT_S:-600}; fi
+		export VIGILANTES_GPU_LOCKED=1
+		exec lockf -k -t "$w" "$RUNDIR/gpu.lock" /bin/sh "$0" "$@"
+	fi ;;
+esac
+cmd=${1:-}
+[ $# -gt 0 ] && shift
+case "$cmd" in
+status) status ;;
+acquire)
+	case "${1:-}" in ""|--force) ;; *) usage ;; esac
+	put hold ""
+	acquire "${1:-}" ;;
+yield)
+	case "${1:-}" in ""|--wait) ;; *) usage ;; esac
+	yield_card "${1:-}" ;;
+release) release ;;
+resume) put hold ""; acquire "" ;;
+boot)
+	log "boot, policy $POLICY"
+	[ "$POLICY" = acquire ] || { echo "boot policy $POLICY: not taking the card"; exit 0; }
+	hold_active && { echo "held: not taking the card"; exit 2; }
+	acquire "" ;;
+tick) tick ;;
+*) usage ;;
+esac

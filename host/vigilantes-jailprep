@@ -1,0 +1,78 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+#
+# vigilantes-jailprep -- what the jails of Vigilantes need before jail -c (brief v5, §5.1), run by
+# rc.d/vigilantes and by `vigilantes build`: the file of this machine's values that jail.conf includes,
+# written from rc.conf.d/vigilantes, and the devfs rulesets of devfs.rules applied with devfs(8) (runtime
+# only: /etc/devfs.rules is not touched, R3). Each ruleset is emptied first, so a second run gives the
+# same rules.
+#
+# Usage: vigilantes-jailprep [--prova]
+#
+# Then the mounts left under the root of a jail that is not running are unmounted, deepest first (phase 2,
+# C6, 2026-12-04: "jail -r vigilantes" without -f jail.conf removes the jail but leaves its 28 nullfs, tmpfs
+# and devfs mounts, and the next jail -c fails with EDEADLK on the first of them). Never for a running jail.
+#
+# For the tests: VIGILANTES_CONF, VIGILANTES_RUNDIR, VIGILANTES_DEVFS_RULES, VIGILANTES_DEVFS, VIGILANTES_JAILCONF,
+# VIGILANTES_JLS, VIGILANTES_MOUNT, VIGILANTES_UMOUNT (the commands).
+set -eu
+
+CONF=${VIGILANTES_CONF:-/usr/local/etc/rc.conf.d/vigilantes}
+RUNDIR=${VIGILANTES_RUNDIR:-/var/run/vigilantes}
+RULES=${VIGILANTES_DEVFS_RULES:-/usr/local/etc/vigilantes/devfs.rules}
+DEVFS=${VIGILANTES_DEVFS:-devfs}
+JAILCONF=${VIGILANTES_JAILCONF:-/usr/local/etc/vigilantes/jail.conf}
+JLS=${VIGILANTES_JLS:-jls}
+MOUNT=${VIGILANTES_MOUNT:-mount}
+UMOUNT=${VIGILANTES_UMOUNT:-umount}
+PROVA=0
+case "${1:-}" in
+"") ;;
+--prova) PROVA=1 ;;
+*) sed -n '3,13p' "$0" | sed 's/^# \{0,1\}//'; exit 64 ;;
+esac
+# shellcheck disable=SC1090
+[ -r "$CONF" ] && . "$CONF"
+root=${vigilantes_root:?vigilantes_root missing in $CONF}
+kobj=${vigilantes_kernobj:?vigilantes_kernobj missing in $CONF}
+case "$root$kobj" in *'"'*|*'$'*|*'\'*) echo "vigilantes-jailprep: bad characters in the paths of $CONF" >&2; exit 1 ;; esac
+
+vars=$(printf '$vg_root = "%s";\n$vg_kernobj = "%s";\n' "$root" "$kobj")
+if [ "$PROVA" = 1 ]; then
+	echo "would write $RUNDIR/jail-vars.conf:"; printf '%s\n' "$vars" | sed 's/^/  /'
+else
+	mkdir -p "$RUNDIR"
+	printf '%s\n' "$vars" >|"$RUNDIR/jail-vars.conf.tmp"
+	mv -f "$RUNDIR/jail-vars.conf.tmp" "$RUNDIR/jail-vars.conf"
+fi
+
+# the rules: "<set> <rule words>", quotes taken off (devfs(8) gets the pattern as one word, unexpanded)
+set -f
+rules=$(awk '
+	/^[[:space:]]*(#|$)/ { next }
+	/^\[/ { n = ""; if (match($0, /=[0-9]+\]/)) n = substr($0, RSTART + 1, RLENGTH - 2); next }
+	/^add / { if (n == "") exit 1; gsub(/\047/, ""); print n, $0 }
+' "$RULES") || { echo "vigilantes-jailprep: bad $RULES" >&2; exit 1; }
+[ -n "$rules" ] || { echo "vigilantes-jailprep: no rules in $RULES" >&2; exit 1; }
+for n in $(printf '%s\n' "$rules" | awk '{ print $1 }' | sort -un); do
+	if [ "$PROVA" = 1 ]; then echo "would empty devfs ruleset $n"; else $DEVFS rule -s "$n" delset; fi
+done
+printf '%s\n' "$rules" | while read -r n rule; do
+	# shellcheck disable=SC2086
+	if [ "$PROVA" = 1 ]; then echo "would add to devfs ruleset $n: $rule"; else $DEVFS rule -s "$n" $rule; fi
+done
+
+# the mounts left by a jail that is not running (names from jail.conf, path "$vg_jails/$name" = $root/jail/<name>)
+set +f
+for j in $(awk '/^[a-z][a-z0-9_]* *\{/ { print $1 }' "$JAILCONF" 2>/dev/null); do
+	$JLS -j "$j" jid >/dev/null 2>&1 && continue
+	$MOUNT -p | awk -v p="$root/jail/$j/" 'index($2, p) == 1 { print length($2), $2 }' | sort -rn | cut -d' ' -f2- |
+	    while read -r m; do
+		if [ "$PROVA" = 1 ]; then
+			echo "would unmount $m (left by the jail $j, not running)"
+		else
+			$UMOUNT "$m" 2>/dev/null || $UMOUNT -f "$m" ||
+			    echo "vigilantes-jailprep: cannot unmount $m (left by the jail $j)" >&2
+		fi
+	done
+done

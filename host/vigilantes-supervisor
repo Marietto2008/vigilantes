@@ -1,0 +1,287 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+#
+# vigilantes-supervisor -- the host-side loop of Vigilantes (brief v5, §7.1), started by rc.d/vigilantes
+# under daemon -r and cpuset. Every few seconds it starts what is due:
+#   collectors (collect.sh) s15 s30 s60 m15 h6 daily, and boot once per boot;
+#   vigilantes-exec intake and tick, every 60 s (not while paused);
+#   vigilantes-gpu tick, every 60 s;
+#   the watchdog, every 30 s.
+# Each job runs in the background under its own lockf and a timeout shorter than its interval, so a slow job
+# never overlaps itself and never delays the others. Nothing is written while the database is not mounted
+# (zroot2 not imported): the loop waits and says so once; jails left pending by rc.d/vigilantes start
+# when it appears.
+#
+# Watchdog (§7.1): vigilantesd writes the epoch in <db>/heartbeat every 30 s. Stale for 180 s: restart the
+# jail's services; still stale 180 s later: restart the jail; still stale: a critical notice. The file
+# <db>/gpu_wedged holds the epoch of the last wedge vigilantesd saw (0 when none): release and acquire the
+# card once; a wedge seen again after that: critical notice "the GPU needs a host reboot". The host is never
+# rebooted.
+#
+# Usage:
+#   vigilantes-supervisor run          the loop (from the service)
+#   vigilantes-supervisor tick [now]   one step at time <now> (default: the clock), for tests
+#   vigilantes-supervisor status       what each job and the watchdog last did
+#
+# Configuration: /usr/local/etc/rc.conf.d/vigilantes (VIGILANTES_CONF), the only file with this machine's
+# values (cpuset, pool, paths). Notices: <db>/notices/<epoch>.<n>.json and syslog (logger -t vigilantes).
+set -eu
+
+CONF=${VIGILANTES_CONF:-/usr/local/etc/rc.conf.d/vigilantes}
+# shellcheck disable=SC1090
+[ -r "$CONF" ] && . "$CONF"
+LIB=${VIGILANTES_LIB:-/usr/local/vigilantes/host}
+DB=${VIGILANTES_DB:-${vigilantes_db:-/var/db/vigilantes}}
+RUNDIR=${VIGILANTES_RUNDIR:-/var/run/vigilantes}
+JAILCONF=${VIGILANTES_JAILCONF:-/usr/local/etc/vigilantes/jail.conf}
+JAIL=${vigilantes_jail:-vigilantes}
+JAILS=${vigilantes_jails:-vigilantes vgsbx}
+PREP=${VIGILANTES_JAILPREP:-$LIB/vigilantes-jailprep}
+STEP=${VIGILANTES_STEP_S:-5}
+STALE_S=${VIGILANTES_STALE_S:-180}
+RESTART_TO=${VIGILANTES_RESTART_TIMEOUT_S:-60}	# the limit of "service vigilantesd restart" (C4)
+# the commands, replaceable in the tests
+COLLECT=${VIGILANTES_COLLECT:-$LIB/collect.sh}
+EXEC=${VIGILANTES_EXEC:-$LIB/vigilantes-exec}
+GPU=${VIGILANTES_GPU:-$LIB/vigilantes-gpu}
+JLS=${VIGILANTES_JLS:-jls}
+JEXEC=${VIGILANTES_JEXEC:-jexec}
+JAILCMD=${VIGILANTES_JAILCMD:-jail}
+LOGGER=${VIGILANTES_LOGGER:-logger}
+BG=${VIGILANTES_BG:-1}		# 0: jobs in the foreground (tests)
+export VIGILANTES_DB="$DB" VIGILANTES_SPOOL="${VIGILANTES_SPOOL:-$DB/spool}" VIGILANTES_RUNDIR="$RUNDIR"
+
+mkdir -p "$RUNDIR/sched" "$RUNDIR/lock"
+get() { cat "$1" 2>/dev/null || echo "${2:-}"; }
+put() { printf '%s\n' "$2" >|"$1.tmp" && mv -f "$1.tmp" "$1"; }
+
+# notice <level> <text>: one document in the database, and syslog
+notice() {
+	lvl=$1; shift
+	n=0
+	while [ -e "$DB/notices/$NOW.$n.json" ]; do n=$((n + 1)); done
+	mkdir -p "$DB/notices"
+	printf '{"epoch": %s, "level": "%s", "source": "supervisor", "text": "%s"}\n' "$NOW" "$lvl" \
+	    "$(printf '%s' "$*" | sed 's/\\/\\\\/g; s/"/\\"/g')" >|"$DB/notices/.$NOW.$n.tmp"
+	mv -f "$DB/notices/.$NOW.$n.tmp" "$DB/notices/$NOW.$n.json"
+	case "$lvl" in critical) p=daemon.crit ;; warning) p=daemon.warning ;; *) p=daemon.notice ;; esac
+	$LOGGER -t vigilantes -p "$p" "$*" 2>/dev/null || true
+}
+
+# the database is mounted: install.sh leaves the mark .vigilantes-db in the db dataset, so an empty
+# mountpoint (pool not imported) is not taken for the database
+db_ready() {
+	[ -d "$DB" ] || return 1
+	[ -e "$DB/.vigilantes-db" ]
+}
+
+# job <name> <interval> <timeout> <command...>: start it if due.  A timeout written f<s> is "timeout -f": for a
+# job that may start a service (the gpu tick starts llama-server), which the plain timeout would wait for and
+# kill at the deadline; the others keep the plain one, which also kills what they leave behind.
+job() {
+	jn=$1; iv=$2; to=$3; shift 3
+	case "$to" in f*) tf=-f; to=${to#f} ;; *) tf= ;; esac
+	last=$(get "$RUNDIR/sched/$jn" 0)
+	[ $((NOW - last)) -ge "$iv" ] || return 0
+	put "$RUNDIR/sched/$jn" "$NOW"
+	if [ "$BG" = 1 ]; then
+		lockf -k -t 0 "$RUNDIR/lock/$jn" timeout $tf "$to" "$@" >/dev/null 2>>"$RUNDIR/$jn.err" &
+	else
+		lockf -k -t 0 "$RUNDIR/lock/$jn" timeout $tf "$to" "$@" >/dev/null 2>>"$RUNDIR/$jn.err" || true
+	fi
+}
+
+paused() { [ "$(get "$DB/state/paused" 0)" = 1 ]; }
+
+# ------------------------------------------------------------------ watchdog
+jail_up() { $JLS -j "$JAIL" jid >/dev/null 2>&1; }
+
+# The watchdog runs inside the loop, so none of its actions may block it.  Phase 2, C4 (2026-12-04): with
+# vigilantesd stopped by SIGSTOP, "service vigilantesd restart" waited forever for a process that could not
+# receive its SIGTERM, and the whole supervisor (collectors, gpu, exec, the watchdog itself) stood still.
+# Now: SIGCONT first (a stopped process then takes its signals), the restart under a 60 s limit, and if it
+# does not finish, SIGKILL: daemon -r starts vigilantesd again.  Jail restart and GPU reset are bounded too.
+# Always "timeout -f" where the command starts a service: without -f FreeBSD's timeout is the reaper of all
+# the descendants and waits for them, so it waited for the daemon just started, and at the deadline killed it
+# (phase 2, 2026-12-04: vigilantesd died 60 s after every restart, the heartbeat went stale every 3.5 min).
+restart_services() {
+	$JEXEC "$JAIL" pkill -CONT -f '[v]igilantesd.py run' >/dev/null 2>&1 || true
+	timeout -f "$RESTART_TO" $JEXEC "$JAIL" service vigilantesd restart >/dev/null 2>&1 && return 0
+	$JEXEC "$JAIL" pkill -KILL -f '[v]igilantesd.py run' >/dev/null 2>&1 || true
+	# the stop may have reached daemon already: then nobody restarts vigilantesd, so start it
+	sleep 2
+	$JEXEC "$JAIL" service vigilantesd status >/dev/null 2>&1 ||
+	    timeout -f "$RESTART_TO" $JEXEC "$JAIL" service vigilantesd start >/dev/null 2>&1 || true
+	notice warning "restarting the jail services did not finish in $RESTART_TO s: vigilantesd killed and restarted"
+}
+
+# A jail that should run and is gone (phase 2, C6, 2026-12-04: after jail -r nobody started it again: rc.d
+# starts the jails only at boot, and "service vigilantes start" says "already running"). Started again at
+# most once every STALE_S; after two failures in a row a critical notice, and no more tries. Only a jail
+# missing for REVIVE_AFTER_S: a jail being created by someone else (C11, 2026-12-05: rc.d's jail -c while this
+# loop started) is not "gone", and the jailprep of a revive would unmount its fresh mounts.
+REVIVE_AFTER_S=${VIGILANTES_REVIVE_AFTER_S:-20}
+revive_jails() {
+	[ "$(get "$RUNDIR/jails" started)" = started ] || return 0
+	for j in $JAILS; do
+		if $JLS -j "$j" jid >/dev/null 2>&1; then
+			[ "$(get "$W/revive-$j" 0)" = 0 ] || put "$W/revive-$j" 0
+			[ "$(get "$W/missing-$j" 0)" = 0 ] || put "$W/missing-$j" 0
+			continue
+		fi
+		m=$(get "$W/missing-$j" 0)
+		if [ "$m" = 0 ]; then put "$W/missing-$j" "$NOW"; continue; fi
+		[ $((NOW - m)) -ge "$REVIVE_AFTER_S" ] || continue
+		n=$(get "$W/revive-$j" 0)
+		[ "$n" -lt 2 ] || continue
+		[ $((NOW - $(get "$W/revive-at-$j" 0))) -ge "$STALE_S" ] || continue
+		put "$W/revive-at-$j" "$NOW"
+		if $PREP >/dev/null 2>&1 && timeout -f 300 $JAILCMD -f "$JAILCONF" -c "$j" >/dev/null 2>&1; then
+			put "$W/revive-$j" 0
+			# the heartbeat of a new vigilantesd counts from now
+			[ "$j" = "$JAIL" ] && put "$W/state" no-jail
+			notice warning "the jail $j was gone: started again"
+		else
+			n=$((n + 1))
+			put "$W/revive-$j" "$n"
+			if [ "$n" -ge 2 ]; then
+				notice critical "the jail $j is gone and does not start again"
+			else
+				notice warning "the jail $j is gone, and starting it again failed"
+			fi
+		fi
+	done
+}
+
+watchdog() {
+	W=$RUNDIR/watchdog
+	mkdir -p "$W"
+	revive_jails
+	if ! jail_up; then
+		put "$W/state" "no-jail"
+		return 0
+	fi
+	st=$(get "$W/state" ok)
+	since=$(get "$W/since" 0)
+	# The jail seen up for the first time, or again after being down: a missing heartbeat, or one older
+	# than that moment, counts from it, not from the epoch (2026-12-02: at the first start the watchdog
+	# restarted the jail services at once, "stale for 1796242653 s").
+	up=$(get "$W/up" "")
+	case "$up" in ""|*[!0-9]*) up="" ;; esac
+	if [ -z "$up" ] || [ "$st" = no-jail ]; then up=$NOW; put "$W/up" "$up"; fi
+	hb=$(get "$DB/heartbeat" 0)
+	case "$hb" in ""|*[!0-9]*) hb=0 ;; esac
+	[ "$hb" -ge "$up" ] || hb=$up
+	if [ $((NOW - hb)) -lt "$STALE_S" ]; then
+		[ "$st" = ok ] || [ "$st" = no-jail ] || notice info "vigilantesd heartbeat back (was $st)"
+		put "$W/state" ok
+	else
+		case "$st" in
+		ok|no-jail)
+			notice warning "vigilantesd heartbeat stale for $((NOW - hb)) s: restarting the jail services"
+			restart_services
+			put "$W/state" services-restarted; put "$W/since" "$NOW" ;;
+		services-restarted)
+			if [ $((NOW - since)) -ge "$STALE_S" ]; then
+				notice warning "vigilantesd still stale: restarting the jail $JAIL"
+				timeout -f 300 $JAILCMD -f "$JAILCONF" -rc "$JAIL" >/dev/null 2>&1 || true
+				put "$W/state" jail-restarted; put "$W/since" "$NOW"
+			fi ;;
+		jail-restarted)
+			if [ $((NOW - since)) -ge "$STALE_S" ]; then
+				notice critical "vigilantesd does not recover after a restart of the jail $JAIL"
+				put "$W/state" given-up; put "$W/since" "$NOW"
+			fi ;;
+		given-up) ;;
+		esac
+	fi
+	# the GPU
+	wg=$(get "$DB/gpu_wedged" 0)
+	case "$wg" in ""|*[!0-9]*) wg=0 ;; esac
+	gs=$(get "$W/gpu" ok)
+	gat=$(get "$W/gpu_at" 0)
+	if [ "$wg" = 0 ]; then
+		[ "$gs" = ok ] || notice info "the GPU is no longer wedged"
+		put "$W/gpu" ok
+	elif [ "$gs" = ok ] && [ "$wg" -gt "$gat" ]; then
+		notice warning "GPU wedged: release and acquire"
+		timeout -f 300 $GPU release >/dev/null 2>&1 || true
+		timeout -f 300 $GPU acquire >/dev/null 2>&1 || true
+		put "$W/gpu" reset; put "$W/gpu_at" "$NOW"
+	elif [ "$gs" = reset ] && [ "$wg" -gt "$gat" ]; then
+		notice critical "the GPU needs a host reboot: still wedged after release and acquire"
+		put "$W/gpu" given-up; put "$W/gpu_at" "$NOW"
+	fi
+	return 0
+}
+
+# ------------------------------------------------------------------ one step
+tick() {
+	NOW=${1:-$(date +%s)}
+	if ! db_ready; then
+		if [ "$(get "$RUNDIR/db" ready)" != missing ]; then
+			put "$RUNDIR/db" missing
+			$LOGGER -t vigilantes -p daemon.warning "database $DB not mounted (is the pool imported?): waiting" 2>/dev/null || true
+		fi
+		return 0
+	fi
+	if [ "$(get "$RUNDIR/db" ready)" = missing ]; then
+		put "$RUNDIR/db" ready
+		notice info "database $DB mounted again"
+	fi
+	# rc.d/vigilantes found no database at boot (on this host zroot2 is imported later, at login): it started
+	# this loop and left the jails pending; they start here, once the pool is there (2026-12-03)
+	if [ "$(get "$RUNDIR/jails" started)" = pending ]; then
+		if $PREP >/dev/null 2>&1; then
+			for j in $JAILS; do
+				$JAILCMD -f "$JAILCONF" -c "$j" >/dev/null 2>&1 || notice warning "the jail $j did not start: blind mode"
+			done
+			$GPU boot >/dev/null 2>&1 || true
+			notice info "database $DB mounted: jails $JAILS started"
+		else
+			notice warning "database $DB mounted, but the jails cannot be prepared: blind mode"
+		fi
+		put "$RUNDIR/jails" started
+	fi
+	boot=$(sysctl -n kern.boottime 2>/dev/null | sed -n 's/.*sec = \([0-9]*\).*/\1/p')
+	if [ "$(get "$RUNDIR/sched/boot-of" -)" != "${VIGILANTES_BOOTTIME:-$boot}" ]; then
+		put "$RUNDIR/sched/boot-of" "${VIGILANTES_BOOTTIME:-$boot}"
+		put "$RUNDIR/sched/boot" 0
+		job boot 0 600 $COLLECT boot
+	fi
+	job s15 15 12 $COLLECT s15
+	job s30 30 25 $COLLECT s30
+	job s60 60 50 $COLLECT s60
+	job m15 900 600 $COLLECT m15
+	job h6 21600 1800 $COLLECT h6
+	job daily 86400 3600 $COLLECT daily
+	if ! paused; then
+		job exec 60 55 /bin/sh -c "$EXEC intake && $EXEC tick"
+	fi
+	job gpu 60 f55 $GPU tick
+	last=$(get "$RUNDIR/sched/watchdog" 0)
+	if [ $((NOW - last)) -ge 30 ]; then
+		put "$RUNDIR/sched/watchdog" "$NOW"
+		watchdog
+	fi
+}
+
+case "${1:-}" in
+run)
+	while :; do
+		tick
+		sleep "$STEP"
+	done ;;
+tick)
+	shift
+	tick "${1:-}" ;;
+status)
+	for j in boot s15 s30 s60 m15 h6 daily exec gpu watchdog; do
+		printf '%-9s last %s\n' "$j" "$(get "$RUNDIR/sched/$j" never)"
+	done
+	printf 'database  %s\n' "$(get "$RUNDIR/db" ready)"
+	printf 'watchdog  %s, gpu %s\n' "$(get "$RUNDIR/watchdog/state" -)" "$(get "$RUNDIR/watchdog/gpu" -)" ;;
+*)
+	sed -n '3,25p' "$0" | sed 's/^# \{0,1\}//'
+	exit 64 ;;
+esac

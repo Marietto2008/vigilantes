@@ -1,0 +1,51 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+#
+# PROVIDE: vigilantes_llm
+# REQUIRE: LOGIN
+# KEYWORD: shutdown
+#
+# rc.d/vigilantes_llm -- inside the jail "vigilantes" (brief v5, 7.2): llama-server under daemon -r, as the
+# unprivileged user vigilantesd, listening on lo0 only (the jail's vnet has nothing else). Started and
+# stopped by host/vigilantes-gpu (onestart/onestop), never at boot by itself.
+#
+# Flags checked against tools/server/README.md of llama.cpp b12181 (the pinned port); VERIFY against the
+# installed llama-server --help (R8). On purpose: no --tools, --agent or MCP options (they give the model
+# the file system: R6), --no-webui, --no-mmproj, and env -i, because LLAMA_ARG_* variables switch the same
+# features on.
+
+. /etc/rc.subr
+
+name=vigilantes_llm
+rcvar=vigilantes_llm_enable
+desc="Vigilantes, llama-server"
+
+load_rc_config $name
+
+: ${vigilantes_llm_enable:=NO}
+# not ${name}_user: rc.subr would run daemon itself through su -m as this user, and daemon -u then
+# fails ("failed to set user environment"). daemon starts as root and drops to it with -u (2026-12-02).
+: ${vigilantes_llm_runas:=vigilantesd}
+: ${vigilantes_llm_model:=/var/db/models/model.gguf}
+: ${vigilantes_llm_ctx:=32768}
+: ${vigilantes_llm_kv:=q8_0}
+: ${vigilantes_llm_port:=8080}
+
+pidfile=/var/run/vigilantes_llm/daemon.pid
+command=/usr/sbin/daemon
+command_args="-r -R 10 -P ${pidfile} -u ${vigilantes_llm_runas} -t vigilantes_llm -o /var/log/vigilantes_llm.log \
+/usr/bin/env -i PATH=/usr/bin:/bin:/usr/local/bin HOME=/nonexistent \
+/usr/bin/nice -n 10 /usr/local/bin/llama-server -m ${vigilantes_llm_model} -ngl 99 -c ${vigilantes_llm_ctx} \
+-fa on -ctk ${vigilantes_llm_kv} -ctv ${vigilantes_llm_kv} -np 1 -t 2 -tb 2 --jinja --metrics --no-webui \
+--no-mmproj --host 127.0.0.1 --port ${vigilantes_llm_port}"
+start_precmd=vigilantes_llm_precmd
+
+vigilantes_llm_precmd()
+{
+	install -d -o root -m 0755 /var/run/vigilantes_llm
+	[ -e /var/log/vigilantes_llm.log ] || install -o "${vigilantes_llm_runas}" -m 0640 /dev/null /var/log/vigilantes_llm.log
+	[ -r "${vigilantes_llm_model}" ] || { warn "no model ${vigilantes_llm_model}"; return 1; }
+	[ -x /usr/local/bin/llama-server ] || { warn "no llama-server: packages not installed yet (jail/install-runtime.sh)"; return 1; }
+}
+
+run_rc_command "$1"

@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: BSD-2-Clause
+#
+# manifest -- the host footprint of Vigilantes (brief v5, §3), read by install.sh, uninstall.sh and the
+# cloud-config generator (R3), so that the three cannot disagree. One item per line, fields separated by
+# TABs:
+#   kind    dir | file | conf (installed only if absent: the owner's afterwards) | user
+#   src     path in the repository (- for dir and user)
+#   dest    path on the host (the user name for user)
+#   mode    octal
+#   owner   user:group
+#   scope   comune (every installation) | macchina (values of this PC)
+#   what    a few words for the inventory
+# The datasets (§3) are not here: install.sh --datasets creates them, only after the G0.0 scrub.
+user	-	vgprobe	-	-	comune	user and group of the probes, no login, no home
+dir	-	/usr/local/vigilantes	0755	root:wheel	comune	code of Vigilantes
+dir	-	/usr/local/vigilantes/host	0755	root:wheel	comune	host scripts
+file	host/vigilantes	/usr/local/vigilantes/host/vigilantes	0555	root:wheel	comune	the command line
+file	host/vigilantes-supervisor	/usr/local/vigilantes/host/vigilantes-supervisor	0555	root:wheel	comune	the supervisor and watchdog
+file	host/vigilantes-exec	/usr/local/vigilantes/host/vigilantes-exec	0555	root:wheel	comune	the probe executor
+file	host/vigilantes-gpu	/usr/local/vigilantes/host/vigilantes-gpu	0555	root:wheel	comune	the GPU tenancy manager
+file	host/collect.sh	/usr/local/vigilantes/host/collect.sh	0555	root:wheel	comune	the collectors
+file	host/cattura-gpu.sh	/usr/local/vigilantes/host/cattura-gpu.sh	0555	root:wheel	comune	cattura-gpu.sh v2 (vendored, R10)
+file	host/inventory.sh	/usr/local/vigilantes/host/inventory.sh	0555	root:wheel	comune	read-only inventory (G0.1)
+file	host/check-kmod-source.sh	/usr/local/vigilantes/host/check-kmod-source.sh	0555	root:wheel	comune	read-only kmod source check (G0.2)
+file	host/vigilantes-jailprep	/usr/local/vigilantes/host/vigilantes-jailprep	0555	root:wheel	comune	jail variables and devfs rulesets
+dir	-	/usr/local/vigilantes/jail	0755	root:wheel	comune	jail-side tools of the host
+dir	-	/usr/local/vigilantes/jail/build	0755	root:wheel	comune	the vgbuild run: ports list and options
+file	jail/build.sh	/usr/local/vigilantes/jail/build.sh	0555	root:wheel	comune	one vgbuild run (vigilantes build)
+file	jail/build/ports	/usr/local/vigilantes/jail/build/ports	0444	root:wheel	comune	the ports of the runtime jail
+file	jail/build/make.conf	/usr/local/vigilantes/jail/build/make.conf	0444	root:wheel	comune	the build options (vgbuild and fetch)
+file	jail/build/fetch.sh	/usr/local/vigilantes/jail/build/fetch.sh	0555	root:wheel	comune	fetch of the distfiles on the host
+file	jail/nvidia-vulkan.sh	/usr/local/vigilantes/jail/nvidia-vulkan.sh	0555	root:wheel	comune	NVIDIA Vulkan userland of the runtime jail
+file	jail/install-runtime.sh	/usr/local/vigilantes/jail/install-runtime.sh	0555	root:wheel	comune	packages of the runtime jail from the local repository
+dir	-	/usr/local/etc/vigilantes	0755	root:wheel	comune	policies
+file	host/policy/allowlist	/usr/local/etc/vigilantes/allowlist	0444	root:wheel	comune	the commands probes may run
+file	host/policy/denylist	/usr/local/etc/vigilantes/denylist	0444	root:wheel	comune	what probes may never name (R2, R11)
+file	host/policy/operator-facts.json	/usr/local/etc/vigilantes/operator-facts.json	0444	root:wheel	comune	the operator facts of 9, for the verifier
+file	host/jail.conf	/usr/local/etc/vigilantes/jail.conf	0444	root:wheel	comune	the jails of Vigilantes (5.1)
+file	host/devfs.rules	/usr/local/etc/vigilantes/devfs.rules	0444	root:wheel	comune	their devfs rulesets, applied at runtime
+file	host/rc.d/vigilantes	/usr/local/etc/rc.d/vigilantes	0555	root:wheel	comune	the service
+conf	host/rc.conf.d/vigilantes	/usr/local/etc/rc.conf.d/vigilantes	0644	root:wheel	macchina	the service's configuration: cpuset, pool, paths
+file	host/newsyslog.conf.d/vigilantes.conf	/usr/local/etc/newsyslog.conf.d/vigilantes.conf	0644	root:wheel	comune	log rotation
+dir	-	/var/log/vigilantes	0750	root:wheel	comune	logs
